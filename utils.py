@@ -12,30 +12,44 @@ from seqeval.metrics.v1 import _prf_divide
 from abc import ABC, abstractmethod
 
 def load_dataset(args, tokenizer, load_type):
-    with open('./Datasets/' + args.dataset + '/' + args.num_unseen_labels + '/seed_' + str(args.seed) + '/' + load_type + '.json', 'r', encoding='utf-8') as f:
+    data_root = './Datasets'
+    source_split = getattr(args, 'cross_domain', False) and load_type in ('train', 'dev')
+    domain = 'fewrel' if source_split else args.dataset
+    split_dir = (os.path.join(data_root, 'fewrel', 'cross_domain', f'seed_{args.seed}') if source_split else
+                 os.path.join(data_root, domain, args.num_unseen_labels, f'seed_{args.seed}'))
+    with open(os.path.join(split_dir, load_type + '.json'), 'r', encoding='utf-8') as f:
         data = json.load(f)
-    with open('./Datasets/' + args.dataset + '/' + args.dataset + '_prompts.json', 'r', encoding='utf-8') as f:
+    prompts_path = (os.path.join(data_root, 'fewrel', 'all', 'fewrel_prompts.json') if source_split else
+                    os.path.join(data_root, domain, domain + '_prompts.json'))
+    with open(prompts_path, 'r', encoding='utf-8') as f:
         descriptions = json.load(f)
 
-    if args.dataset == 'wikizsl':
+    if domain == 'wikizsl':
         dataset = WikiZSLDataset(args, data)
-    elif args.dataset == 'fewrel':
+    elif domain in ('fewrel', 'pubmed', 'nyt'):
         dataset = FewRelDataset(args, data)
+    else:
+        raise ValueError(f'Unsupported dataset: {domain}')
 
     if load_type == 'train':
         train_collator = TrainCollator(args, tokenizer, descriptions)
         data_loader = DataLoader(dataset, batch_size=args.train_batch_size, shuffle=True, collate_fn=train_collator, num_workers=args.num_workers)
     else:
-        with open('./Datasets/' + args.dataset + '/' + args.num_unseen_labels + '/seed_' + str(args.seed) + '/' + load_type + '_labels.json', 'r', encoding='utf-8') as f:
+        with open(os.path.join(split_dir, load_type + '_labels.json'), 'r', encoding='utf-8') as f:
             relations = json.load(f)
 
         eval_collator = EvalCollator(args, tokenizer, descriptions, relations)
-        data_loader = DataLoader(dataset, batch_size=args.eval_batch_size, shuffle=True, collate_fn=eval_collator, num_workers=args.num_workers)
+        if getattr(args, 'cross_domain', False) or getattr(args, 'select_by_dev', False):
+            sampler = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(args.seed)).tolist()
+            data_loader = DataLoader(dataset, batch_size=args.eval_batch_size, sampler=sampler, collate_fn=eval_collator, num_workers=args.num_workers)
+        else:
+            data_loader = DataLoader(dataset, batch_size=args.eval_batch_size, shuffle=True, collate_fn=eval_collator, num_workers=args.num_workers)
 
     return data_loader
 
 def compute_macro_PRF(
-        predicted_idx: np.ndarray, gold_idx: np.ndarray, i=-1, empty_label=None
+        predicted_idx: np.ndarray, gold_idx: np.ndarray, i=-1, empty_label=None,
+        macro_by_gold=False,
 ):
     # https://github.com/dinobby/ZS-BERT/blob/master/model/evaluation.py
     """
@@ -47,6 +61,8 @@ def compute_macro_PRF(
         i = len(predicted_idx)
 
     complete_rel_set = set(gold_idx) - {empty_label}
+    if not complete_rel_set:
+        return 0.0, 0.0, 0.0
     avg_prec = 0.0
     avg_rec = 0.0
 
@@ -60,7 +76,8 @@ def compute_macro_PRF(
         avg_prec += prec
         avg_rec += rec
     f1 = 0.0
-    avg_prec = avg_prec / len(set(predicted_idx[:i]))
+    prec_denom = len(complete_rel_set) if macro_by_gold else len(set(predicted_idx[:i]))
+    avg_prec = avg_prec / prec_denom
     avg_rec = avg_rec / len(complete_rel_set)
     if (avg_rec + avg_prec) > 0:
         f1 = 2.0 * avg_prec * avg_rec / (avg_prec + avg_rec)
