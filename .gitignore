@@ -1,3 +1,7 @@
 __pycache__
 Datasets/raw/
 checkpoints/
+logs/error_analysis_cross_domain_dev5_pubmed_nyt.md
+logs/error_analysis_fewrel_indomain_m5_10_15.md
+logs/error_analysis_fewrel_m15_ablations.md
+logs/error_analysis_wikizsl_indomain_m5_10_15.md
