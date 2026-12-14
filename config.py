@@ -5,10 +5,8 @@ def parsers():
 
     parser.add_argument('--encoder_name', type=str, default='google-bert/bert-base-uncased')
     parser.add_argument('--dataset', type=str, default='fewrel')
-    parser.add_argument('--select_by_dev', action='store_true',
-                        help='In-domain: select best checkpoint per seed by dev F1, then evaluate that checkpoint on test')
     parser.add_argument('--cross_domain', action='store_true',
-                        help='Cross-domain: train FewRel with 5 held-out dev relations, select best checkpoint by FewRel dev F1, then test on PubMed and NYT')
+                        help='Cross-domain: train in-domain FewRel (unseen_5 or unseen_10), save best checkpoint per seed by FewRel test F1, then test on PubMed and NYT at the same m')
     parser.add_argument('--num_unseen_labels', type=str, default='unseen_5')
     parser.add_argument('--num_seeds', type=int, default=5)
     parser.add_argument('--num_epochs', type=int, default=3)
@@ -50,7 +48,9 @@ def parsers():
         parser.error('--num_seeds and --num_epochs must be positive')
     if args.cross_domain and args.dataset != 'fewrel':
         parser.error('--cross_domain trains on FewRel; use --dataset fewrel')
+    if args.cross_domain and args.num_unseen_labels not in ('unseen_5', 'unseen_10'):
+        parser.error('--cross_domain only supports --num_unseen_labels unseen_5 or unseen_10')
     if args.cross_domain and args.error_output:
-        if '{dataset}' not in args.error_output or '{m}' not in args.error_output:
-            parser.error('Cross-domain --error_output must contain {dataset} and {m}')
+        if '{dataset}' not in args.error_output:
+            parser.error('Cross-domain --error_output must contain {dataset}')
     return args

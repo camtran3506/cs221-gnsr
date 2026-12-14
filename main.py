@@ -44,11 +44,11 @@ from config import parsers
 from training import Trainer
 from transformers import set_seed
 from utils import add_entity_markers
-from preprocess_cross_domain import NUM_DEV_RELATIONS, TEST_SETTINGS
+from preprocess_cross_domain import TEST_SETTINGS
 
-CROSS_DOMAIN_PROTOCOL = 'fewrel_dev5_v1'
+CROSS_DOMAIN_PROTOCOL = 'fewrel_test_best_v1'
 DATA_DIR = Path('./Datasets')
-CROSS_DOMAIN_CHECKPOINT_ROOT = Path('./checkpoints/cross_domain_dev5')
+CROSS_DOMAIN_CHECKPOINT_ROOT = Path('./checkpoints/cross_domain')
 SCORE_DIR = Path('./logs/scores')
 
 os.environ['TOKENIZERS_PARALLELISM'] = '0'
@@ -371,8 +371,9 @@ def encoder_filename_tag(encoder_name):
 
 
 def resolve_checkpoint_dir(args):
-    """Keep each backbone and ablation's checkpoints separate."""
-    return CROSS_DOMAIN_CHECKPOINT_ROOT / encoder_filename_tag(args.encoder_name) / args.ablation
+    """Keep each backbone, ablation, source dataset, and m split's checkpoints separate."""
+    return (CROSS_DOMAIN_CHECKPOINT_ROOT / encoder_filename_tag(args.encoder_name) /
+            args.ablation / args.dataset / args.num_unseen_labels)
 
 
 def cross_domain_evaluation_signature(args, setting, current_seed):
@@ -384,13 +385,14 @@ def cross_domain_evaluation_signature(args, setting, current_seed):
         digest.update(path.read_bytes())
         digest.update(b'\0')
     evaluation_config = {name: getattr(args, name) for name in
-                         ('encoder_name', 'ablation', 'hidden_size', 'max_length', 'eval_batch_size')}
+                         ('encoder_name', 'ablation', 'dataset', 'num_unseen_labels',
+                          'hidden_size', 'max_length', 'eval_batch_size')}
     evaluation_config['checkpoint_path'] = str((resolve_checkpoint_dir(args) / f'seed_{current_seed}.pt').resolve())
     digest.update(json.dumps(evaluation_config, sort_keys=True).encode('utf-8'))
     return digest.hexdigest()
 
 
-def resolve_error_output_path(args):
+def resolve_error_output_path(args, source_dataset='fewrel'):
     """Resolve JSONL error-analysis path matching logs/gnsr_<dataset>_m<unseen_m>.jsonl."""
     if args.error_output:
         if getattr(args, 'cross_domain', False):
@@ -403,26 +405,26 @@ def resolve_error_output_path(args):
     suffix = '' if ablation == 'none' else f'_{ablation}'
     if getattr(args, 'cross_domain', False):
         model_tag = encoder_filename_tag(args.encoder_name)
-        return f'./logs/gnsr_{model_tag}_fewrel_dev5_to_{args.dataset}_m{m_tag}{suffix}.jsonl'
-    if getattr(args, 'select_by_dev', False):
-        model_tag = encoder_filename_tag(args.encoder_name)
-        return f'./logs/gnsr_{model_tag}_{args.dataset}_m{m_tag}_dev{suffix}.jsonl'
+        return f'./logs/gnsr_{model_tag}_{source_dataset}_m{m_tag}_to_{args.dataset}_m{m_tag}{suffix}.jsonl'
     return f"./logs/gnsr_{args.dataset}_m{m_tag}{suffix}.jsonl"
 
 
 def cross_domain_settings(args):
+    m = int(args.num_unseen_labels.replace('unseen_', ''))
     settings = []
     for domain, m_values in TEST_SETTINGS.items():
-        for m in m_values:
+        if m in m_values:
             target_args = copy(args)
             target_args.dataset = domain
-            target_args.num_unseen_labels = f'unseen_{m}'
+            target_args.num_unseen_labels = args.num_unseen_labels
             settings.append(target_args)
-    required = [DATA_DIR / 'fewrel/all/fewrel_prompts.json']
+    if not settings:
+        raise ValueError(f'No cross-domain target settings configured for {args.num_unseen_labels}')
+    required = [DATA_DIR / args.dataset / f'{args.dataset}_prompts.json']
     for s in range(args.num_seeds):
-        folder = DATA_DIR / 'fewrel/cross_domain' / f'seed_{s}'
+        folder = DATA_DIR / args.dataset / args.num_unseen_labels / f'seed_{s}'
         required.extend(folder / name for name in
-                        ('train.json', 'train_labels.json', 'dev.json', 'dev_labels.json'))
+                        ('train.json', 'train_labels.json', 'test.json', 'test_labels.json'))
     for setting in settings:
         required.append(DATA_DIR / setting.dataset / f'{setting.dataset}_prompts.json')
         for s in range(args.num_seeds):
@@ -435,28 +437,30 @@ def cross_domain_settings(args):
 
 
 def write_cross_domain_scores(run_config, settings, completed, started_at, elapsed_seconds):
-    """Export dev history and test scores from checkpoints selected only on dev."""
+    """Export source test history and target scores from checkpoints selected by source test F1."""
     finished_at = datetime.now(started_at.tzinfo)
     model_tag = encoder_filename_tag(run_config['encoder_name'])
+    source_dataset = run_config['dataset']
+    m_tag = run_config['num_unseen_labels'].replace('unseen_', '')
+    m_val = int(m_tag)
     SCORE_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = SCORE_DIR / f'scores_cross_domain_{model_tag}_dev5_{started_at:%Y%m%d_%H%M%S_%f}.csv'
+    output_path = SCORE_DIR / f'scores_cross_domain_{model_tag}_{source_dataset}_m{m_tag}_{started_at:%Y%m%d_%H%M%S_%f}.csv'
     config_columns = {
         name: json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else value
         for name, value in run_config.items()
     }
     common = {
         **config_columns,
-        'source_dataset': 'fewrel',
-        'selection_metric': 'fewrel_dev_f1',
-        'num_dev_relations': NUM_DEV_RELATIONS,
+        'source_dataset': source_dataset,
+        'selection_metric': f'{source_dataset}_test_f1',
         'run_started_at': started_at.isoformat(timespec='microseconds'),
         'run_finished_at': finished_at.isoformat(timespec='microseconds'),
         'run_duration_seconds': round(elapsed_seconds, 3),
     }
     fields = [
         'row_type', 'encoder_name', 'source_dataset', 'test_dataset', 'm', 'seed',
-        'epoch', 'is_selected_epoch', 'precision', 'recall', 'f1', 'dev_f1',
-        'selection_metric', 'num_dev_relations', 'checkpoint',
+        'epoch', 'is_selected_epoch', 'precision', 'recall', 'f1', 'source_f1',
+        'selection_metric', 'checkpoint',
         'run_started_at', 'run_finished_at', 'run_duration_seconds',
         *[name for name in config_columns if name != 'encoder_name'],
     ]
@@ -464,16 +468,25 @@ def write_cross_domain_scores(run_config, settings, completed, started_at, elaps
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         first_key = (settings[0].dataset, settings[0].num_unseen_labels)
-        for s in range(run_config['num_seeds']):
-            summary = completed[first_key][s]['summary']
-            for metrics in summary['dev_epoch_metrics']:
+        source_summaries = [completed[first_key][s]['summary'] for s in range(run_config['num_seeds'])]
+        for summary in source_summaries:
+            for metrics in summary['source_epoch_metrics']:
                 writer.writerow({
                     **common, **metrics,
-                    'row_type': 'dev_epoch', 'test_dataset': 'fewrel',
-                    'm': NUM_DEV_RELATIONS, 'seed': s, 'epoch': metrics['epoch'] + 1,
+                    'row_type': 'source_test_epoch', 'test_dataset': source_dataset,
+                    'm': m_val, 'seed': summary['seed'], 'epoch': metrics['epoch'] + 1,
                     'is_selected_epoch': metrics['epoch'] == summary['selected_epoch'],
-                    'dev_f1': metrics['f1'], 'checkpoint': summary['checkpoint'],
+                    'source_f1': metrics['f1'], 'checkpoint': summary['checkpoint'],
                 })
+        selected_source_epochs = {summary['selected_epoch'] + 1 for summary in source_summaries}
+        mean_source_best = _mean_metrics([summary['best_source_metrics'] for summary in source_summaries])
+        writer.writerow({
+            **common, **mean_source_best,
+            'row_type': 'mean_source_best', 'test_dataset': source_dataset,
+            'm': m_val, 'seed': 'mean', 'is_selected_epoch': True,
+            'source_f1': mean_source_best['f1'],
+            'epoch': next(iter(selected_source_epochs)) if len(selected_source_epochs) == 1 else '',
+        })
         for setting in settings:
             key = (setting.dataset, setting.num_unseen_labels)
             summaries = [completed[key][s]['summary'] for s in range(run_config['num_seeds'])]
@@ -484,15 +497,15 @@ def write_cross_domain_scores(run_config, settings, completed, started_at, elaps
                     **common, **target, **summary['selected_epoch_metrics'],
                     'row_type': 'seed_selected', 'seed': summary['seed'],
                     'epoch': summary['selected_epoch'] + 1, 'is_selected_epoch': True,
-                    'dev_f1': summary['best_dev_metrics']['f1'],
+                    'source_f1': summary['best_source_metrics']['f1'],
                     'checkpoint': summary['checkpoint'],
                 })
             selected_epochs = {summary['selected_epoch'] + 1 for summary in summaries}
             writer.writerow({
                 **common, **target,
                 **_mean_metrics([summary['selected_epoch_metrics'] for summary in summaries]),
-                'row_type': 'mean_dev_selected', 'seed': 'mean', 'is_selected_epoch': True,
-                'dev_f1': sum(summary['best_dev_metrics']['f1'] for summary in summaries) / len(summaries),
+                'row_type': 'mean_source_selected', 'seed': 'mean', 'is_selected_epoch': True,
+                'source_f1': sum(summary['best_source_metrics']['f1'] for summary in summaries) / len(summaries),
                 'epoch': next(iter(selected_epochs)) if len(selected_epochs) == 1 else '',
             })
     print(f'Cross-domain score CSV: {output_path}')
@@ -505,31 +518,31 @@ def run_cross_domain(args):
     run_config = {name: value for name, value in vars(args).items() if name != 'seed'}
     settings = cross_domain_settings(args)
     checkpoint_dir = resolve_checkpoint_dir(args)
+    m_val = int(args.num_unseen_labels.replace('unseen_', ''))
     source_splits = {}
     for s in range(args.num_seeds):
-        folder = DATA_DIR / 'fewrel/cross_domain' / f'seed_{s}'
+        folder = DATA_DIR / args.dataset / args.num_unseen_labels / f'seed_{s}'
         split = {}
-        for name in ('train', 'dev'):
+        for name in ('train', 'test'):
             with (folder / f'{name}_labels.json').open(encoding='utf-8') as stream:
                 split[f'{name}_relations'] = json.load(stream)
-        if (len(split['dev_relations']) != NUM_DEV_RELATIONS or
-                len(set(split['dev_relations'])) != NUM_DEV_RELATIONS or
-                set(split['train_relations']) & set(split['dev_relations'])):
-            raise ValueError(f'{folder}: expected 5 dev relations disjoint from train')
+        if (len(split['test_relations']) != m_val or
+                len(set(split['test_relations'])) != m_val or
+                set(split['train_relations']) & set(split['test_relations'])):
+            raise ValueError(f'{folder}: expected {m_val} test relations disjoint from train')
         source_splits[s] = split
     evaluation_signatures = {}
     for setting in settings:
         for s in range(args.num_seeds):
-            if setting.dataset == 'nyt' and setting.num_unseen_labels != 'unseen_25':
-                path = DATA_DIR / 'nyt' / setting.num_unseen_labels / f'seed_{s}' / 'test_labels.json'
-                with path.open(encoding='utf-8') as stream:
-                    test_relations = set(json.load(stream))
-                source_relations = (set(source_splits[s]['train_relations']) |
-                                    set(source_splits[s]['dev_relations']))
-                overlap = test_relations & source_relations
-                if overlap:
-                    raise ValueError(f'NYT {setting.num_unseen_labels}/seed_{s} has FewRel relation overlap: '
-                                     f'{sorted(overlap)}. Run python preprocess_cross_domain.py again.')
+            path = DATA_DIR / setting.dataset / setting.num_unseen_labels / f'seed_{s}' / 'test_labels.json'
+            with path.open(encoding='utf-8') as stream:
+                test_relations = set(json.load(stream))
+            source_relations = (set(source_splits[s]['train_relations']) |
+                                set(source_splits[s]['test_relations']))
+            overlap = test_relations & source_relations
+            if overlap:
+                raise ValueError(f'{setting.dataset} {setting.num_unseen_labels}/seed_{s} has '
+                                 f'{args.dataset} relation overlap: {sorted(overlap)}.')
             key = (setting.dataset, setting.num_unseen_labels, s)
             evaluation_signatures[key] = cross_domain_evaluation_signature(args, setting, s)
     for s in range(args.num_seeds):
@@ -541,7 +554,7 @@ def run_cross_domain(args):
     completed, paths = {}, {}
     for setting in settings:
         key = (setting.dataset, setting.num_unseen_labels)
-        path = resolve_error_output_path(setting)
+        path = resolve_error_output_path(setting, source_dataset=args.dataset)
         paths[key] = path
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         existing = load_existing_seed_analyses(path) if args.resume else {}
@@ -549,6 +562,8 @@ def run_cross_domain(args):
             s: analysis for s, analysis in existing.items()
             if s in source_splits and
             analysis['summary'].get('protocol') == CROSS_DOMAIN_PROTOCOL and
+            analysis['summary'].get('source_dataset') == args.dataset and
+            analysis['summary'].get('source_num_unseen_labels') == args.num_unseen_labels and
             analysis['summary'].get('source_split') == source_splits[s] and
             analysis['summary'].get('encoder_name') == args.encoder_name and
             analysis['summary'].get('ablation') == args.ablation and
@@ -567,7 +582,6 @@ def run_cross_domain(args):
             print(f'Skipping completed cross-domain seed: {s}')
             continue
         args.seed = s
-        set_seed(s)
         trainer = Trainer(args)
         checkpoint = checkpoint_dir / f'seed_{s}.pt'
 
@@ -576,8 +590,8 @@ def run_cross_domain(args):
             if saved.get('protocol') != CROSS_DOMAIN_PROTOCOL:
                 raise ValueError(f'Checkpoint protocol mismatch: {checkpoint}; remove it to retrain.')
             if saved['source_split'] != source_splits[s]:
-                raise ValueError(f'Train/dev relation split differs from checkpoint: {checkpoint}')
-            for name in ('encoder_name', 'hidden_size', 'ablation', 'max_length'):
+                raise ValueError(f'Train/test relation split differs from checkpoint: {checkpoint}')
+            for name in ('encoder_name', 'hidden_size', 'ablation', 'max_length', 'dataset', 'num_unseen_labels'):
                 if saved['args'][name] != getattr(args, name):
                     raise ValueError(f'Checkpoint {name}={saved["args"][name]!r}; '
                                      f'current argument is {getattr(args, name)!r}')
@@ -588,48 +602,52 @@ def run_cross_domain(args):
                                  f'remove {checkpoint} to retrain.')
             trainer.model.load_state_dict(saved['model'])
             del saved['model']
-            print(f'Resuming from best-dev checkpoint: {checkpoint}, epoch={saved["epoch"] + 1}')
+            print(f'Resuming from best-{args.dataset}-test checkpoint: {checkpoint}, epoch={saved["epoch"] + 1}')
         else:
-            dev_history = []
+            source_history = []
             best = {'epoch': None, 'metrics': None, 'model': None}
 
-            def evaluate_dev(epoch):
-                result = trainer.evaluate_preserving_rng(epoch, 'dev')
+            def evaluate_source_test(epoch):
+                result = trainer.evaluate(epoch, 'test')
                 metrics = {name: result[name] for name in ('epoch', 'precision', 'recall', 'f1')}
-                dev_history.append(metrics)
+                source_history.append(metrics)
                 if best['metrics'] is None or metrics['f1'] > best['metrics']['f1']:
                     best.update(epoch=epoch, metrics=metrics,
                                 model={name: value.detach().cpu().clone()
                                        for name, value in trainer.model.state_dict().items()})
                 return metrics
 
-            trainer.train(epoch_callback=evaluate_dev)
+            trainer.train(epoch_callback=evaluate_source_test)
             saved = {'model': best.pop('model'), 'seed': s, 'epoch': best['epoch'],
                      'args': dict(vars(args)), 'protocol': CROSS_DOMAIN_PROTOCOL,
                      'num_epochs_trained': args.num_epochs, 'source_split': source_splits[s],
-                     'dev_metrics': best['metrics'], 'dev_epoch_metrics': dev_history}
+                     'source_test_metrics': best['metrics'], 'source_epoch_metrics': source_history}
             checkpoint_dir.mkdir(parents=True, exist_ok=True)
             temporary = checkpoint.with_suffix('.pt.tmp')
             torch.save(saved, temporary)
             os.replace(temporary, checkpoint)
             trainer.model.load_state_dict(saved['model'])
             del saved['model']
-            print(f'Selected epoch {saved["epoch"] + 1} by FewRel dev F1={saved["dev_metrics"]["f1"]:.6f}')
+            print(f'Selected epoch {saved["epoch"] + 1} by {args.dataset} test '
+                  f'F1={saved["source_test_metrics"]["f1"]:.6f}')
 
         for setting in pending:
             setting.seed = s
             key = (setting.dataset, setting.num_unseen_labels)
             result = trainer.evaluate_preserving_rng(saved['epoch'], 'test', eval_args=setting)
             analysis = build_seed_analysis(setting, s, [result])
-            analysis['summary'].update(source_dataset='fewrel', cross_domain=True,
+            analysis['summary'].update(source_dataset=args.dataset,
+                                       source_num_unseen_labels=args.num_unseen_labels,
+                                       cross_domain=True,
                                        checkpoint=str(checkpoint),
                                        evaluation_epochs=[saved['epoch']],
                                        protocol=CROSS_DOMAIN_PROTOCOL, encoder_name=args.encoder_name,
                                        evaluation_signature=evaluation_signatures[(*key, s)],
                                        source_split=source_splits[s], num_epochs_trained=saved['num_epochs_trained'],
-                                       selection_metric='fewrel_dev_f1', selected_epoch=saved['epoch'],
+                                       selection_metric=f'{args.dataset}_test_f1', selected_epoch=saved['epoch'],
                                        selected_epoch_metrics={name: result[name] for name in ('precision', 'recall', 'f1')},
-                                       best_dev_metrics=saved['dev_metrics'], dev_epoch_metrics=saved['dev_epoch_metrics'])
+                                       best_source_metrics=saved['source_test_metrics'],
+                                       source_epoch_metrics=saved['source_epoch_metrics'])
             completed[key][s] = analysis
             with open(paths[key], 'a', encoding='utf-8') as stream:
                 _write_seed_records(stream, analysis)
@@ -639,19 +657,27 @@ def run_cross_domain(args):
             torch.cuda.empty_cache()
         _evict_torch_so_page_cache()
 
+    first_key = (settings[0].dataset, settings[0].num_unseen_labels)
+    mean_source_best = _mean_metrics([
+        completed[first_key][s]['summary']['best_source_metrics'] for s in range(args.num_seeds)
+    ])
+    print(args.dataset, args.num_unseen_labels, 'mean best-epoch metrics:', mean_source_best)
+
     for setting in settings:
         key = (setting.dataset, setting.num_unseen_labels)
         analyses = [completed[key][s] for s in range(args.num_seeds)]
         summary = build_m_summary(setting, analyses)
-        summary.update(source_dataset='fewrel', cross_domain=True,
+        summary.update(source_dataset=args.dataset,
+                       source_num_unseen_labels=args.num_unseen_labels,
+                       cross_domain=True,
                        encoder_name=args.encoder_name,
-                       protocol=CROSS_DOMAIN_PROTOCOL, selection_metric='fewrel_dev_f1',
-                       mean_dev_selected_metrics=_mean_metrics([
+                       protocol=CROSS_DOMAIN_PROTOCOL, selection_metric=f'{args.dataset}_test_f1',
+                       mean_source_selected_metrics=_mean_metrics([
                            analysis['summary']['selected_epoch_metrics'] for analysis in analyses]))
         with open(paths[key], 'a', encoding='utf-8') as stream:
             stream.write(json.dumps(summary, ensure_ascii=False) + '\n')
         print(setting.dataset, setting.num_unseen_labels,
-              'mean best-dev checkpoint metrics:', summary['mean_dev_selected_metrics'])
+              'mean source-selected checkpoint metrics:', summary['mean_source_selected_metrics'])
 
     return write_cross_domain_scores(run_config, settings, completed, started_at,
                                      time.perf_counter() - run_timer)
@@ -668,15 +694,6 @@ if __name__ == '__main__':
 
     if getattr(args, 'resume', False) and os.path.exists(output_path):
         completed_seeds = load_existing_seed_analyses(output_path)
-        if getattr(args, 'select_by_dev', False):
-            completed_seeds = {
-                s: a for s, a in completed_seeds.items()
-                if a['summary'].get('selection_metric') == 'dev_f1'
-                and a['summary'].get('encoder_name') == args.encoder_name
-                and a['summary'].get('ablation') == args.ablation
-                and a['summary'].get('checkpoint')
-                and Path(a['summary']['checkpoint']).is_file()
-            }
         with open(output_path, 'w', encoding='utf-8') as f:
             for s in sorted(completed_seeds):
                 _write_seed_records(f, completed_seeds[s])
@@ -694,22 +711,10 @@ if __name__ == '__main__':
             continue
 
         args.seed = s
-        if getattr(args, 'select_by_dev', False):
-            set_seed(s)
         trainer = Trainer(args)
         epoch_results = trainer.train()
 
         seed_analysis = build_seed_analysis(args, s, epoch_results)
-        if getattr(args, 'select_by_dev', False):
-            seed_analysis['summary'].update(
-                selection_metric='dev_f1',
-                encoder_name=args.encoder_name,
-                checkpoint=str(trainer.checkpoint_path),
-                best_dev_metrics=trainer.best_dev_metrics,
-                dev_epoch_metrics=trainer.dev_epoch_metrics,
-                selected_epoch=trainer.best_dev_metrics['epoch'],
-                selected_epoch_metrics=seed_analysis['summary']['best_epoch_metrics'],
-            )
         all_seed_analyses.append(seed_analysis)
 
         with open(output_path, 'a', encoding='utf-8') as f:
@@ -724,12 +729,6 @@ if __name__ == '__main__':
         _evict_torch_so_page_cache()
 
     m_summary = build_m_summary(args, all_seed_analyses)
-    if getattr(args, 'select_by_dev', False):
-        m_summary.update(
-            selection_metric='dev_f1',
-            encoder_name=args.encoder_name,
-            mean_dev_selected_metrics=m_summary['mean_best_epoch_metrics'],
-        )
     with open(output_path, 'a', encoding='utf-8') as f:
         f.write(json.dumps(m_summary, ensure_ascii=False) + '\n')
         f.flush()

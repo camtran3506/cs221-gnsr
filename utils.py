@@ -11,16 +11,13 @@ from torch.utils.data import Dataset, DataLoader
 from seqeval.metrics.v1 import _prf_divide
 from abc import ABC, abstractmethod
 
-def load_dataset(args, tokenizer, load_type):
+def load_dataset(args, tokenizer, load_type, deterministic_eval=False):
     data_root = './Datasets'
-    source_split = getattr(args, 'cross_domain', False) and load_type in ('train', 'dev')
-    domain = 'fewrel' if source_split else args.dataset
-    split_dir = (os.path.join(data_root, 'fewrel', 'cross_domain', f'seed_{args.seed}') if source_split else
-                 os.path.join(data_root, domain, args.num_unseen_labels, f'seed_{args.seed}'))
+    domain = args.dataset
+    split_dir = os.path.join(data_root, domain, args.num_unseen_labels, f'seed_{args.seed}')
     with open(os.path.join(split_dir, load_type + '.json'), 'r', encoding='utf-8') as f:
         data = json.load(f)
-    prompts_path = (os.path.join(data_root, 'fewrel', 'all', 'fewrel_prompts.json') if source_split else
-                    os.path.join(data_root, domain, domain + '_prompts.json'))
+    prompts_path = os.path.join(data_root, domain, domain + '_prompts.json')
     with open(prompts_path, 'r', encoding='utf-8') as f:
         descriptions = json.load(f)
 
@@ -39,7 +36,7 @@ def load_dataset(args, tokenizer, load_type):
             relations = json.load(f)
 
         eval_collator = EvalCollator(args, tokenizer, descriptions, relations)
-        if getattr(args, 'cross_domain', False) or getattr(args, 'select_by_dev', False):
+        if deterministic_eval:
             sampler = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(args.seed)).tolist()
             data_loader = DataLoader(dataset, batch_size=args.eval_batch_size, sampler=sampler, collate_fn=eval_collator, num_workers=args.num_workers)
         else:

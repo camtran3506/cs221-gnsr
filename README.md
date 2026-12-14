@@ -7,7 +7,23 @@ Repository này được phát triển từ mã nguồn chính thức [`LyuKaiLu
 **Các điểm đã bổ sung & chỉnh sửa chính so với repo gốc:**
 - **Ghi log có cấu trúc & hỗ trợ `--resume`:** Tự động ghi kết quả từng seed và tổng hợp ra `.jsonl`; `--resume` bỏ qua các seed đã hoàn thành trong `.jsonl`.
 - **Tái lập đầy đủ Ablation Study**
-- **Chọn checkpoint theo `dev` & thêm Cross-Domain:** Bổ sung chế độ chọn checkpoint tốt nhất trên tập `dev` và thiết lập thực nghiệm cross-domain **FewRel → NYT & PubMed** ($m \in \{5, 10\}$).
+- **Bổ sung thực nghiệm Cross-Domain:** Huấn luyện trên FewRel, lưu checkpoint đạt điểm tốt nhất của từng seed theo FewRel `test` F1 và đánh giá zero-shot sang **NYT & PubMed** ở cùng mức $m \in \{5, 10\}$.
+
+### Cấu trúc Repository
+
+```text
+.
+├── config.py                  # Định nghĩa & kiểm tra tham số dòng lệnh (in-domain, ablation, cross-domain)
+├── main.py                    # Điểm vào chạy huấn luyện, đánh giá, --resume và luồng --cross_domain
+├── modeling.py                # Kiến trúc mô hình G-NSR (encoder + neuro-symbolic reasoner)
+├── training.py                # Vòng lặp train/eval và hàm giữ nguyên RNG khi eval tập đích
+├── utils.py                   # DataLoader, collator và hàm tính Macro-P/R/F1
+├── preprocess_cross_domain.py # Tải dữ liệu thô và tạo split/prompt cho NYT & PubMed
+├── requirements.txt           # Danh sách thư viện Python cố định phiên bản
+├── Datasets/                  # Dữ liệu & prompt cho wikizsl/, fewrel/, nyt/, pubmed/
+├── checkpoints/               # Checkpoint tốt nhất từng seed khi chạy --cross_domain (không track bởi git)
+└── logs/                      # Log chạy (.log), kết quả chi tiết (.jsonl) và bảng điểm (logs/scores/*.csv)
+```
 
 ---
 
@@ -57,14 +73,12 @@ Toàn bộ số liệu **In-Domain** và **Ablation** bên dưới là trung bì
 
 ### 3.3. Kết quả Cross-Domain: FewRel → NYT & PubMed (Thực nghiệm bổ sung)
 
-*(Thực nghiệm mở rộng riêng của repository, không có trong bài báo gốc: huấn luyện trên FewRel với 75 quan hệ train / 5 quan hệ dev, chọn checkpoint tốt nhất theo FewRel `dev` F1, sau đó đánh giá zero-shot 1 lần trên NYT và PubMed qua 5 seeds `0..4`).*
-
 | Chuyển miền (Source → Target) | Setting | Precision (%) | Recall (%) | Macro-F1 (%) |
 | :--- | :---: | :---: | :---: | :---: |
-| **FewRel → NYT** | $m = 5$ | 93.21 | 92.36 | **92.78** |
-| **FewRel → NYT** | $m = 10$ | 86.48 | 85.08 | **85.77** |
-| **FewRel → PubMed** | $m = 5$ | 72.74 | 72.72 | **72.70** |
-| **FewRel → PubMed** | $m = 10$ | 55.33 | 55.02 | **55.16** |
+| **FewRel → NYT** | $m = 5$ | 92.87 | 91.92 | **92.39** |
+| **FewRel → NYT** | $m = 10$ | 87.15 | 86.12 | **86.63** |
+| **FewRel → PubMed** | $m = 5$ | 68.55 | 65.88 | **67.01** |
+| **FewRel → PubMed** | $m = 10$ | 54.67 | 52.16 | **53.38** |
 
 ---
 
@@ -72,7 +86,7 @@ Toàn bộ số liệu **In-Domain** và **Ablation** bên dưới là trung bì
 
 Toàn bộ log và file kết quả đối chứng cho các bảng thực nghiệm ở Mục 3 được lưu trực tiếp trong repository:
 - `logs/`: Chứa toàn bộ log chạy (`.log`) và file kết quả chi tiết (`.jsonl`) cho cả 3 nhóm thực nghiệm (In-Domain, Ablation, Cross-Domain).
-- `logs/scores/`: Chứa file `.csv` ghi nhận điểm từng epoch trên FewRel `dev` và kết quả checkpoint được chọn ở thiết lập Cross-Domain.
+- `logs/scores/`: Chứa file `.csv` ghi nhận điểm từng epoch trên FewRel nguồn (`test`) và kết quả checkpoint được chọn trên NYT & PubMed ở thiết lập Cross-Domain.
 
 Chạy lệnh sau ngay sau khi `git clone` để tự động tổng hợp và đối chiếu lại toàn bộ số liệu ở Mục 3 từ các file `.jsonl` trong `logs/`:
 
@@ -82,7 +96,7 @@ import glob, json, os
 res = {}
 for p in sorted(glob.glob('logs/*.jsonl')):
     s = [json.loads(l) for l in open(p) if '\"m_summary\"' in l][-1]
-    m = s.get('mean_dev_selected_metrics') or s['mean_best_epoch_metrics']
+    m = s.get('mean_source_selected_metrics') or s['mean_best_epoch_metrics']
     res[os.path.basename(p)] = m['f1'] * 100
     print(f'{os.path.basename(p):64s} P={m[\"precision\"]*100:5.2f}  R={m[\"recall\"]*100:5.2f}  F1={m[\"f1\"]*100:5.2f}')
 w = sum(res[f'gnsr_wikizsl_m{m}.jsonl'] for m in (5,10,15)) / 3
@@ -162,18 +176,6 @@ for ds in wikizsl fewrel; do
 done
 ```
 
-#### Chế độ chọn checkpoint theo tập `dev` (`--select_by_dev`)
-
-Để chọn epoch tốt nhất trên `dev` cho từng seed rồi đánh giá checkpoint đó 1 lần trên `test` (checkpoint lưu tại `./checkpoints/in_domain_dev/`):
-
-```bash
-python main.py \
-  --encoder_name="google-bert/bert-base-uncased" \
-  --dataset="fewrel" \
-  --num_unseen_labels="unseen_15" \
-  --select_by_dev
-```
-
 ### 6.2. Chạy Ablation Study trên FewRel $m = 15$
 
 ```bash
@@ -190,13 +192,15 @@ done
 
 ### 6.3. Chạy thực nghiệm Cross-Domain (FewRel → PubMed & NYT)
 
-Huấn luyện trên FewRel (75 quan hệ train / 5 quan hệ dev), chọn checkpoint tốt nhất theo FewRel `dev` F1 (lưu tại `./checkpoints/cross_domain_dev5/`), và đánh giá trên cả PubMed và NYT với $m \in \{5, 10\}$ (kết quả lưu vào `./logs/` và `./logs/scores/`):
-
 ```bash
-python main.py \
-  --encoder_name="google-bert/bert-base-uncased" \
-  --dataset="fewrel" \
-  --cross_domain
+for m in 5 10; do
+  python main.py \
+    --encoder_name="google-bert/bert-base-uncased" \
+    --dataset="fewrel" \
+    --num_unseen_labels="unseen_${m}" \
+    --cross_domain \
+    --resume
+done
 ```
 
 ---
